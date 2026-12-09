@@ -97,7 +97,7 @@ jobs:
           A=android
           P=$A/app/src/main
           J=$P/java/com/priyamrai/noxdays
-          mkdir -p $J $P/assets/www $P/res/values $P/res/drawable $P/res/mipmap-anydpi-v26 $P/res/mipmap-xxxhdpi
+          mkdir -p $J $P/assets/www $P/res/values $P/res/drawable $P/res/xml $P/res/layout $P/res/mipmap-anydpi-v26 $P/res/mipmap-xxxhdpi
 
           # web files (service worker is not needed inside the app)
           cp -r "$WEB_OUT"/. $P/assets/www/
@@ -152,7 +152,7 @@ jobs:
 
               defaultConfig {
                   applicationId 'com.priyamrai.noxdays'
-                  minSdk 24
+                  minSdk 26
                   targetSdk 35
                   versionCode runNumber
                   versionName "1.0.${runNumber}"
@@ -193,6 +193,8 @@ jobs:
           cat > $P/AndroidManifest.xml <<'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
               <application
                   android:label="Nox Days"
                   android:icon="@mipmap/ic_launcher"
@@ -211,6 +213,21 @@ jobs:
                           <category android:name="android.intent.category.LAUNCHER" />
                       </intent-filter>
                   </activity>
+                  <receiver android:name=".NoxWidget" android:exported="false">
+                      <intent-filter>
+                          <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                      </intent-filter>
+                      <meta-data android:name="android.appwidget.provider" android:resource="@xml/nox_widget_info" />
+                  </receiver>
+                  <receiver android:name=".NoxReceiver" android:exported="false">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED" />
+                          <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                          <action android:name="android.intent.action.TIME_SET" />
+                          <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+                          <action android:name="android.intent.action.DATE_CHANGED" />
+                      </intent-filter>
+                  </receiver>
               </application>
           </manifest>
           EOF
@@ -244,6 +261,11 @@ jobs:
           import android.app.Activity;
           import android.app.AlertDialog;
           import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.app.NotificationManager;
+          import android.os.Build;
+          import android.provider.Settings;
+          import android.Manifest;
           import android.graphics.Color;
           import android.net.Uri;
           import android.os.Bundle;
@@ -275,6 +297,7 @@ jobs:
               private static final String START_URL = "https://" + HOST + "/";
               private static final int REQ_FILE = 1;
               private static final int REQ_SAVE = 2;
+              private static final int REQ_NOTIF = 3;
 
               private static final String HOOK_JS =
                   "(function(){if(window.__ddHook)return;window.__ddHook=1;"
@@ -380,10 +403,77 @@ jobs:
                       }
                   });
 
+                  Nox.scheduleAll(this);
+                  Nox.updateWidgets(this);
                   web.loadUrl(START_URL);
               }
 
+              private boolean notifGranted() {
+                  return Build.VERSION.SDK_INT < 33
+                          || checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED;
+              }
+
+              private void askNotifPermission() {
+                  if (!notifGranted()) {
+                      requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIF);
+                  }
+              }
+
+              @Override
+              public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+                  super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+                  if (requestCode == REQ_NOTIF) {
+                      Nox.scheduleAll(this);
+                  }
+              }
+
               private class Bridge {
+                  @JavascriptInterface
+                  public void syncData(String itemsJson, String prefsJson) {
+                      Nox.sp(MainActivity.this).edit()
+                              .putString("items", itemsJson == null ? "[]" : itemsJson)
+                              .putString("prefs", prefsJson == null ? "{}" : prefsJson)
+                              .apply();
+                      Nox.scheduleAll(MainActivity.this);
+                      Nox.updateWidgets(MainActivity.this);
+                      final boolean wantsNotif = Nox.prefs(MainActivity.this).notify;
+                      runOnUiThread(() -> {
+                          android.content.SharedPreferences sp = Nox.sp(MainActivity.this);
+                          if (wantsNotif && !sp.getBoolean("asked", false) && !notifGranted()) {
+                              sp.edit().putBoolean("asked", true).apply();
+                              askNotifPermission();
+                          }
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public boolean notificationsAllowed() {
+                      NotificationManager nm = getSystemService(NotificationManager.class);
+                      return nm != null && nm.areNotificationsEnabled();
+                  }
+
+                  @JavascriptInterface
+                  public void requestNotificationPermission() {
+                      runOnUiThread(() -> {
+                          if (Build.VERSION.SDK_INT >= 33 && !notifGranted()) {
+                              askNotifPermission();
+                          }
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public void openNotificationSettings() {
+                      runOnUiThread(() -> {
+                          try {
+                              Intent i = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS);
+                              i.putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName());
+                              startActivity(i);
+                          } catch (Exception e) {
+                              Toast.makeText(MainActivity.this, "Could not open settings", Toast.LENGTH_LONG).show();
+                          }
+                      });
+                  }
+
                   @JavascriptInterface
                   public void saveFile(final String name, final String mime, String base64) {
                       pendingBytes = Base64.decode(base64, Base64.DEFAULT);
@@ -495,6 +585,655 @@ jobs:
                               || mime.contains("xml");
                       return new WebResourceResponse(mime, text ? "utf-8" : null, in);
                   }
+              }
+          }
+          EOF
+
+          cat > $P/res/layout/widget_nox.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:id="@+id/w_root"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:orientation="vertical"
+              android:padding="12dp"
+              android:background="@drawable/widget_bg">
+
+              <TextView
+                  android:layout_width="wrap_content"
+                  android:layout_height="wrap_content"
+                  android:text="NEXT UP"
+                  android:textColor="#FF5C636B"
+                  android:textSize="10sp"
+                  android:letterSpacing="0.15" />
+
+              <TextView
+                  android:id="@+id/w_empty"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:layout_marginTop="8dp"
+                  android:text="Nothing yet. Open Nox Days to add something."
+                  android:textColor="#FF7C858F"
+                  android:textSize="13sp"
+                  android:visibility="gone" />
+
+              <LinearLayout
+                  android:id="@+id/w_row1"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:layout_marginTop="6dp"
+                  android:gravity="center_vertical"
+                  android:orientation="horizontal">
+                  <TextView
+                      android:id="@+id/w_dot1"
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:text="●"
+                      android:textSize="10sp" />
+                  <TextView
+                      android:id="@+id/w_name1"
+                      android:layout_width="0dp"
+                      android:layout_height="wrap_content"
+                      android:layout_weight="1"
+                      android:layout_marginStart="8dp"
+                      android:ellipsize="end"
+                      android:maxLines="1"
+                      android:textColor="#FFFFFFFF"
+                      android:textSize="14sp" />
+                  <TextView
+                      android:id="@+id/w_value1"
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:layout_marginStart="8dp"
+                      android:textSize="15sp"
+                      android:textStyle="bold" />
+                  <TextView
+                      android:id="@+id/w_unit1"
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:layout_marginStart="3dp"
+                      android:textColor="#FF7C858F"
+                      android:textSize="11sp" />
+              </LinearLayout>
+
+              <LinearLayout
+                  android:id="@+id/w_row2"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:layout_marginTop="6dp"
+                  android:gravity="center_vertical"
+                  android:orientation="horizontal">
+                  <TextView
+                      android:id="@+id/w_dot2"
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:text="●"
+                      android:textSize="10sp" />
+                  <TextView
+                      android:id="@+id/w_name2"
+                      android:layout_width="0dp"
+                      android:layout_height="wrap_content"
+                      android:layout_weight="1"
+                      android:layout_marginStart="8dp"
+                      android:ellipsize="end"
+                      android:maxLines="1"
+                      android:textColor="#FFFFFFFF"
+                      android:textSize="14sp" />
+                  <TextView
+                      android:id="@+id/w_value2"
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:layout_marginStart="8dp"
+                      android:textSize="15sp"
+                      android:textStyle="bold" />
+                  <TextView
+                      android:id="@+id/w_unit2"
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:layout_marginStart="3dp"
+                      android:textColor="#FF7C858F"
+                      android:textSize="11sp" />
+              </LinearLayout>
+
+              <LinearLayout
+                  android:id="@+id/w_row3"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:layout_marginTop="6dp"
+                  android:gravity="center_vertical"
+                  android:orientation="horizontal">
+                  <TextView
+                      android:id="@+id/w_dot3"
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:text="●"
+                      android:textSize="10sp" />
+                  <TextView
+                      android:id="@+id/w_name3"
+                      android:layout_width="0dp"
+                      android:layout_height="wrap_content"
+                      android:layout_weight="1"
+                      android:layout_marginStart="8dp"
+                      android:ellipsize="end"
+                      android:maxLines="1"
+                      android:textColor="#FFFFFFFF"
+                      android:textSize="14sp" />
+                  <TextView
+                      android:id="@+id/w_value3"
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:layout_marginStart="8dp"
+                      android:textSize="15sp"
+                      android:textStyle="bold" />
+                  <TextView
+                      android:id="@+id/w_unit3"
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:layout_marginStart="3dp"
+                      android:textColor="#FF7C858F"
+                      android:textSize="11sp" />
+              </LinearLayout>
+
+          </LinearLayout>
+          EOF
+
+          cat > $P/res/xml/nox_widget_info.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+              android:minWidth="250dp"
+              android:minHeight="110dp"
+              android:targetCellWidth="4"
+              android:targetCellHeight="2"
+              android:resizeMode="horizontal|vertical"
+              android:widgetCategory="home_screen"
+              android:updatePeriodMillis="0"
+              android:initialLayout="@layout/widget_nox"
+              android:description="@string/widget_description" />
+          EOF
+
+          cat > $P/res/drawable/widget_bg.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <solid android:color="#FF000000" />
+              <corners android:radius="20dp" />
+              <stroke android:width="1dp" android:color="#FF1C1F23" />
+          </shape>
+          EOF
+
+          cat > $P/res/drawable/ic_stat_nox.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp"
+              android:height="24dp"
+              android:viewportWidth="24"
+              android:viewportHeight="24">
+              <path
+                  android:fillColor="#FFFFFFFF"
+                  android:fillType="evenOdd"
+                  android:pathData="M12,3a9,9 0,1 0,0 18a9,9 0,1 0,0 -18zM12,7a5,5 0,1 1,0 10a5,5 0,1 1,0 -10z" />
+          </vector>
+          EOF
+
+          cat > $P/res/values/strings.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="widget_description">The three things coming up soonest</string>
+          </resources>
+          EOF
+
+          cat > $J/NoxCalc.java <<'EOF'
+          package com.priyamrai.noxdays;
+
+          import java.time.LocalDate;
+          import java.time.temporal.ChronoUnit;
+          import java.util.ArrayList;
+          import java.util.Collections;
+          import java.util.Comparator;
+          import java.util.List;
+
+          /**
+           * Day counting for the home-screen widget and reminders. This mirrors src/lib/refill.ts so the
+           * phone can recount every day on its own, even when the app has not been opened.
+           * Pure Java (no Android classes) so it can be tested on its own.
+           */
+          final class NoxCalc {
+              static final int TILL_SOON_DAYS = 7;
+              static final int AUTO_COMPLETE_DAYS = 7;
+
+              private NoxCalc() {}
+
+              static final class Item {
+                  final String name;
+                  final boolean till;
+                  /** Cycle in days for "since" items, 0 = none. */
+                  final int interval;
+                  final LocalDate last;
+                  /** "till" target date, otherwise null. */
+                  final LocalDate target;
+
+                  Item(String name, boolean till, int interval, LocalDate last, LocalDate target) {
+                      this.name = name;
+                      this.till = till;
+                      this.interval = interval;
+                      this.last = last;
+                      this.target = target;
+                  }
+              }
+
+              static final class Row {
+                  final Item item;
+                  /** False for open "since" tracking (no cycle). */
+                  final boolean hasRemaining;
+                  final int remaining;
+                  final int daysSince;
+                  /** ok / low / due / neutral */
+                  final String status;
+                  /** Due date ("since" with a cycle) or target date ("till"), otherwise null. */
+                  final LocalDate next;
+                  final String value;
+                  final String unit;
+                  /** The colour name to show: a "till" date that is behind us goes quiet (neutral). */
+                  final String tone;
+
+                  Row(Item item, boolean hasRemaining, int remaining, int daysSince, String status, LocalDate next) {
+                      this.item = item;
+                      this.hasRemaining = hasRemaining;
+                      this.remaining = remaining;
+                      this.daysSince = daysSince;
+                      this.status = status;
+                      this.next = next;
+                      this.tone = (item.till && hasRemaining && remaining < 0) ? "neutral" : status;
+                      String v;
+                      String u;
+                      if (!hasRemaining) {
+                          v = String.valueOf(daysSince);
+                          u = daysSince == 1 ? "day since" : "days since";
+                      } else if (remaining == 0) {
+                          if (item.till) {
+                              v = "Today";
+                              u = "target day";
+                          } else {
+                              v = "0";
+                              u = "due today";
+                          }
+                      } else if (remaining < 0) {
+                          int n = -remaining;
+                          v = String.valueOf(n);
+                          if (item.till) {
+                              u = n == 1 ? "day ago" : "days ago";
+                          } else {
+                              u = n == 1 ? "day over" : "days over";
+                          }
+                      } else {
+                          v = String.valueOf(remaining);
+                          u = remaining == 1 ? "day left" : "days left";
+                      }
+                      this.value = v;
+                      this.unit = u;
+                  }
+              }
+
+              static int daysBetween(LocalDate from, LocalDate to) {
+                  return (int) ChronoUnit.DAYS.between(from, to);
+              }
+
+              static int lowThreshold(int intervalDays) {
+                  return Math.max(3, (int) Math.round(intervalDays * 0.2));
+              }
+
+              static Row compute(Item it, LocalDate today) {
+                  if (it.till) {
+                      LocalDate target = it.target != null ? it.target : it.last;
+                      int rem = daysBetween(today, target);
+                      String status = rem <= 0 ? "due" : (rem <= TILL_SOON_DAYS ? "low" : "neutral");
+                      return new Row(it, true, rem, 0, status, target);
+                  }
+                  int since = Math.max(0, daysBetween(it.last, today));
+                  if (it.interval <= 0) {
+                      return new Row(it, false, 0, since, "neutral", null);
+                  }
+                  int rem = it.interval - since;
+                  String status = rem <= 0 ? "due" : (rem <= lowThreshold(it.interval) ? "low" : "ok");
+                  return new Row(it, true, rem, since, status, it.last.plusDays(it.interval));
+              }
+
+              /** A "till" item more than a week past its date has moved to Completed in the app, so it is skipped here. */
+              static boolean isActive(Row r) {
+                  return !(r.item.till && r.hasRemaining && r.remaining < -AUTO_COMPLETE_DAYS);
+              }
+
+              /** Same order as sortItems(..., "soonest") in the app. */
+              static final Comparator<Row> SOONEST = (a, b) -> {
+                  if (a.hasRemaining && b.hasRemaining) {
+                      int ta = a.remaining == 0 ? 0 : 1;
+                      int tb = b.remaining == 0 ? 0 : 1;
+                      if (ta != tb) return ta - tb;
+                      if (a.remaining != b.remaining) return Integer.compare(a.remaining, b.remaining);
+                      return a.item.name.compareToIgnoreCase(b.item.name);
+                  }
+                  if (a.hasRemaining) return -1;
+                  if (b.hasRemaining) return 1;
+                  if (a.daysSince != b.daysSince) return Integer.compare(b.daysSince, a.daysSince);
+                  return a.item.name.compareToIgnoreCase(b.item.name);
+              };
+
+              static List<Row> mostUrgent(List<Item> items, LocalDate today, int count) {
+                  List<Row> rows = new ArrayList<>();
+                  for (Item it : items) {
+                      Row r = compute(it, today);
+                      if (isActive(r)) rows.add(r);
+                  }
+                  Collections.sort(rows, SOONEST);
+                  return rows.size() > count ? new ArrayList<>(rows.subList(0, count)) : rows;
+              }
+          }
+          EOF
+
+          cat > $J/Nox.java <<'EOF'
+          package com.priyamrai.noxdays;
+
+          import android.app.AlarmManager;
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.appwidget.AppWidgetManager;
+          import android.content.ComponentName;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.os.Bundle;
+          import android.view.View;
+          import android.widget.RemoteViews;
+
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+
+          import java.time.LocalDate;
+          import java.time.LocalDateTime;
+          import java.time.ZoneId;
+          import java.util.ArrayList;
+          import java.util.List;
+
+          /** Home-screen widget, reminders and alarms. Everything runs on the phone, nothing goes online. */
+          final class Nox {
+              static final String ACTION_REMINDER = "com.priyamrai.noxdays.REMINDER";
+              static final String ACTION_MIDNIGHT = "com.priyamrai.noxdays.MIDNIGHT";
+
+              private static final String PREFS = "nox";
+              private static final String CHANNEL = "reminders";
+              private static final int NOTIFICATION_ID = 100;
+              private static final int REQ_REMINDER = 11;
+              private static final int REQ_MIDNIGHT = 12;
+
+              private static final int COLOR_OK = 0xFF6E8B7A;
+              private static final int COLOR_LOW = 0xFF9E8256;
+              private static final int COLOR_DUE = 0xFF9E6666;
+              private static final int COLOR_NEUTRAL = 0xFF7C858F;
+
+              private static final int[] ROW = {R.id.w_row1, R.id.w_row2, R.id.w_row3};
+              private static final int[] DOT = {R.id.w_dot1, R.id.w_dot2, R.id.w_dot3};
+              private static final int[] NAME = {R.id.w_name1, R.id.w_name2, R.id.w_name3};
+              private static final int[] VALUE = {R.id.w_value1, R.id.w_value2, R.id.w_value3};
+              private static final int[] UNIT = {R.id.w_unit1, R.id.w_unit2, R.id.w_unit3};
+
+              private Nox() {}
+
+              static SharedPreferences sp(Context c) {
+                  return c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+              }
+
+              /* ---------- stored data (copied from the app by AndroidBridge.syncData) ---------- */
+
+              static final class Prefs {
+                  boolean notify = true;
+                  int hour = 7;
+                  int minute = 0;
+                  boolean dayBefore = true;
+                  boolean onDay = false;
+              }
+
+              static Prefs prefs(Context c) {
+                  Prefs p = new Prefs();
+                  try {
+                      JSONObject o = new JSONObject(sp(c).getString("prefs", "{}"));
+                      p.notify = o.optBoolean("notify", true);
+                      p.hour = Math.max(0, Math.min(23, o.optInt("hour", 7)));
+                      p.minute = Math.max(0, Math.min(59, o.optInt("minute", 0)));
+                      p.dayBefore = o.optBoolean("dayBefore", true);
+                      p.onDay = o.optBoolean("onDay", false);
+                  } catch (Exception e) {
+                      /* defaults */
+                  }
+                  return p;
+              }
+
+              static List<NoxCalc.Item> loadItems(Context c) {
+                  List<NoxCalc.Item> out = new ArrayList<>();
+                  JSONArray a;
+                  try {
+                      a = new JSONArray(sp(c).getString("items", "[]"));
+                  } catch (Exception e) {
+                      return out;
+                  }
+                  for (int i = 0; i < a.length(); i++) {
+                      try {
+                          JSONObject o = a.getJSONObject(i);
+                          boolean till = "till".equals(o.optString("mode", "since"));
+                          String t = o.optString("targetDate", "");
+                          out.add(new NoxCalc.Item(
+                                  o.optString("name", ""),
+                                  till,
+                                  o.optInt("intervalDays", 0),
+                                  LocalDate.parse(o.optString("lastRefilled", "")),
+                                  t.isEmpty() ? null : LocalDate.parse(t)));
+                      } catch (Exception e) {
+                          /* skip a bad item, keep the rest */
+                      }
+                  }
+                  return out;
+              }
+
+              /* ---------- widget ---------- */
+
+              private static int color(String tone) {
+                  switch (tone) {
+                      case "ok": return COLOR_OK;
+                      case "low": return COLOR_LOW;
+                      case "due": return COLOR_DUE;
+                      default: return COLOR_NEUTRAL;
+                  }
+              }
+
+              private static PendingIntent launchIntent(Context c) {
+                  Intent i = c.getPackageManager().getLaunchIntentForPackage(c.getPackageName());
+                  if (i == null) i = new Intent(c, MainActivity.class);
+                  return PendingIntent.getActivity(c, 0, i, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+              }
+
+              static RemoteViews buildViews(Context c, List<NoxCalc.Row> rows, Bundle options) {
+                  RemoteViews v = new RemoteViews(c.getPackageName(), R.layout.widget_nox);
+                  int heightDp = options != null ? options.getInt(AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT, 110) : 110;
+                  if (heightDp <= 0) heightDp = 110;
+                  int fit = Math.max(1, Math.min(3, (heightDp - 26) / 32));
+                  for (int i = 0; i < 3; i++) {
+                      if (i < rows.size() && i < fit) {
+                          NoxCalc.Row r = rows.get(i);
+                          int col = color(r.tone);
+                          v.setViewVisibility(ROW[i], View.VISIBLE);
+                          v.setTextViewText(NAME[i], r.item.name);
+                          v.setTextViewText(VALUE[i], r.value);
+                          v.setTextViewText(UNIT[i], r.unit);
+                          v.setTextColor(DOT[i], col);
+                          v.setTextColor(VALUE[i], col);
+                      } else {
+                          v.setViewVisibility(ROW[i], View.GONE);
+                      }
+                  }
+                  v.setViewVisibility(R.id.w_empty, rows.isEmpty() ? View.VISIBLE : View.GONE);
+                  v.setOnClickPendingIntent(R.id.w_root, launchIntent(c));
+                  return v;
+              }
+
+              static void updateWidgets(Context c) {
+                  try {
+                      AppWidgetManager m = AppWidgetManager.getInstance(c);
+                      int[] ids = m.getAppWidgetIds(new ComponentName(c, NoxWidget.class));
+                      if (ids == null || ids.length == 0) return;
+                      List<NoxCalc.Row> rows = NoxCalc.mostUrgent(loadItems(c), LocalDate.now(), 3);
+                      for (int id : ids) {
+                          m.updateAppWidget(id, buildViews(c, rows, m.getAppWidgetOptions(id)));
+                      }
+                  } catch (Exception e) {
+                      /* a widget problem must never crash the app */
+                  }
+              }
+
+              /* ---------- reminders ---------- */
+
+              static void postReminders(Context c) {
+                  Prefs p = prefs(c);
+                  if (!p.notify) return;
+                  NotificationManager nm = c.getSystemService(NotificationManager.class);
+                  if (nm == null || !nm.areNotificationsEnabled()) return;
+
+                  LocalDate today = LocalDate.now();
+                  List<String[]> hits = new ArrayList<>();
+                  for (NoxCalc.Item it : loadItems(c)) {
+                      NoxCalc.Row r = NoxCalc.compute(it, today);
+                      if (!NoxCalc.isActive(r) || r.next == null) continue;
+                      int days = NoxCalc.daysBetween(today, r.next);
+                      if (days == 1 && p.dayBefore) {
+                          hits.add(new String[]{it.name, it.till ? "Tomorrow" : "Due tomorrow"});
+                      } else if (days == 0 && p.onDay) {
+                          hits.add(new String[]{it.name, it.till ? "Today" : "Due today"});
+                      }
+                  }
+                  if (hits.isEmpty()) return;
+
+                  nm.createNotificationChannel(new NotificationChannel(CHANNEL, "Reminders", NotificationManager.IMPORTANCE_DEFAULT));
+                  Notification.Builder b = new Notification.Builder(c, CHANNEL)
+                          .setSmallIcon(R.drawable.ic_stat_nox)
+                          .setContentIntent(launchIntent(c))
+                          .setAutoCancel(true);
+                  if (hits.size() == 1) {
+                      b.setContentTitle(hits.get(0)[0]).setContentText(hits.get(0)[1]);
+                  } else {
+                      Notification.InboxStyle style = new Notification.InboxStyle();
+                      StringBuilder summary = new StringBuilder();
+                      for (String[] h : hits) {
+                          style.addLine(h[0] + " · " + h[1].toLowerCase());
+                          if (summary.length() > 0) summary.append(", ");
+                          summary.append(h[0]);
+                      }
+                      b.setContentTitle(hits.size() + " coming up").setContentText(summary.toString()).setStyle(style);
+                  }
+                  nm.notify(NOTIFICATION_ID, b.build());
+              }
+
+              /** After a restart: send today's reminder if its time already passed and it was not sent yet. */
+              static void catchUp(Context c) {
+                  Prefs p = prefs(c);
+                  if (!p.notify) return;
+                  LocalDateTime now = LocalDateTime.now();
+                  LocalDateTime at = LocalDate.now().atTime(p.hour, p.minute);
+                  String today = LocalDate.now().toString();
+                  if (!now.isBefore(at) && now.isBefore(at.plusHours(8)) && !today.equals(sp(c).getString("last_sent", ""))) {
+                      postReminders(c);
+                      sp(c).edit().putString("last_sent", today).apply();
+                  }
+              }
+
+              /* ---------- alarms (inexact, no special permission) ---------- */
+
+              private static void setAlarm(Context c, AlarmManager am, int request, String action, LocalDateTime when) {
+                  Intent i = new Intent(c, NoxReceiver.class).setAction(action);
+                  PendingIntent pi = PendingIntent.getBroadcast(c, request, i, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+                  long at = when.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli();
+                  am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi);
+              }
+
+              private static void cancelAlarm(Context c, AlarmManager am, int request, String action) {
+                  Intent i = new Intent(c, NoxReceiver.class).setAction(action);
+                  PendingIntent pi = PendingIntent.getBroadcast(c, request, i, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+                  am.cancel(pi);
+              }
+
+              /** Sets the next widget refresh (just after midnight) and the next reminder (at the chosen time). */
+              static void scheduleAll(Context c) {
+                  try {
+                      AlarmManager am = c.getSystemService(AlarmManager.class);
+                      if (am == null) return;
+                      setAlarm(c, am, REQ_MIDNIGHT, ACTION_MIDNIGHT, LocalDate.now().plusDays(1).atTime(0, 5));
+
+                      Prefs p = prefs(c);
+                      if (p.notify && (p.dayBefore || p.onDay)) {
+                          LocalDateTime t = LocalDate.now().atTime(p.hour, p.minute);
+                          if (!t.isAfter(LocalDateTime.now())) t = t.plusDays(1);
+                          setAlarm(c, am, REQ_REMINDER, ACTION_REMINDER, t);
+                      } else {
+                          cancelAlarm(c, am, REQ_REMINDER, ACTION_REMINDER);
+                      }
+                  } catch (Exception e) {
+                      /* never crash the app over an alarm */
+                  }
+              }
+          }
+          EOF
+
+          cat > $J/NoxReceiver.java <<'EOF'
+          package com.priyamrai.noxdays;
+
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+
+          import java.time.LocalDate;
+
+          /** Runs the daily reminder, the midnight widget refresh and re-arms the alarms after a restart or time change. */
+          public class NoxReceiver extends BroadcastReceiver {
+              @Override
+              public void onReceive(Context context, Intent intent) {
+                  String action = intent == null ? null : intent.getAction();
+                  if (action == null) return;
+                  try {
+                      if (Nox.ACTION_REMINDER.equals(action)) {
+                          Nox.postReminders(context);
+                          Nox.sp(context).edit().putString("last_sent", LocalDate.now().toString()).apply();
+                      } else if (Intent.ACTION_BOOT_COMPLETED.equals(action)) {
+                          Nox.catchUp(context);
+                      }
+                  } finally {
+                      Nox.scheduleAll(context);
+                      Nox.updateWidgets(context);
+                  }
+              }
+          }
+          EOF
+
+          cat > $J/NoxWidget.java <<'EOF'
+          package com.priyamrai.noxdays;
+
+          import android.appwidget.AppWidgetManager;
+          import android.appwidget.AppWidgetProvider;
+          import android.content.Context;
+          import android.os.Bundle;
+
+          /** Home-screen widget: the three most urgent items. */
+          public class NoxWidget extends AppWidgetProvider {
+              @Override
+              public void onUpdate(Context context, AppWidgetManager manager, int[] appWidgetIds) {
+                  Nox.updateWidgets(context);
+              }
+
+              @Override
+              public void onAppWidgetOptionsChanged(Context context, AppWidgetManager manager, int appWidgetId, Bundle newOptions) {
+                  Nox.updateWidgets(context);
+              }
+
+              @Override
+              public void onEnabled(Context context) {
+                  Nox.scheduleAll(context);
               }
           }
           EOF
