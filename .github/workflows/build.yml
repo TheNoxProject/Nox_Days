@@ -429,11 +429,19 @@ jobs:
 
               @Override
               public void onBackPressed() {
-                  if (web != null && web.canGoBack()) {
-                      web.goBack();
-                  } else {
+                  if (web == null) {
                       super.onBackPressed();
+                      return;
                   }
+                  // The page closes its top layer (dialog, settings, about...) and answers true.
+                  // On the home screen it answers false and the app closes.
+                  web.evaluateJavascript(
+                      "(function(){try{return window.__noxBack?window.__noxBack():false}catch(e){return false}})()",
+                      value -> {
+                          if (!"true".equals(value)) {
+                              finish();
+                          }
+                      });
               }
 
               private InputStream openAsset(String path) {
